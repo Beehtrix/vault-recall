@@ -57,15 +57,15 @@ def main():
         idx = load(tmp, meta, "2026-12-14T00:00:00")
         engine = FakeEngine()
 
-        chk("a mirror with no sidecar is refilled", idx._ensure_mirror_fresh(engine) is None and engine.refills == 1)
+        chk("a mirror with no sidecar is refilled", idx._ensure_mirror_fresh(engine) is True and engine.refills == 1)
         chk("the refill hands over the loaded meta", engine.held == meta)
         chk("the sidecar records the build it came from",
             json.loads(vr.mirror_stamp_path(idx.dir, "fake").read_text())["indexed_at"] == "2026-12-14T00:00:00")
         chk("a fresh sidecar counts as fresh", vr.mirror_is_fresh(idx.dir, "fake", "2026-12-14T00:00:00") is True)
         chk("another build's sidecar is not fresh", vr.mirror_is_fresh(idx.dir, "fake", "2026-12-14T01:00:00") is False)
 
-        idx._ensure_mirror_fresh(engine)
-        chk("a second call does not refill again", engine.refills == 1)
+        chk("a second call does not refill again",
+            idx._ensure_mirror_fresh(engine) is True and engine.refills == 1)
 
         # The bug: index runs again without --backend, so the chunk list changes but
         # the mirror still holds the old ids.
@@ -149,6 +149,99 @@ def main():
             chk("a failed refill does not cache a handle", raised and broken._backend is None)
         finally:
             vrb.open_backend = original
+
+    # A reader that loaded an older build must not publish its mirror over a newer one.
+    print("stale reader")
+    with tempfile.TemporaryDirectory() as tmp5:
+        import numpy as np
+        d5 = Path(tmp5)
+        sub5 = d5 / ".vault-recall"
+        sub5.mkdir(parents=True, exist_ok=True)
+        newer = [{"path": "a/aaa.md", "text": "aaa"}, {"path": "a/one.md", "text": "one"}]
+
+        def write_build(chunks, tag):
+            (sub5 / "meta.json").write_text(json.dumps(
+                {"version": vr.__version__, "model": vr.EMBED_MODEL, "indexed_at": tag,
+                 "build_id": tag, "chunks": chunks}), encoding="utf-8")
+            np.save(sub5 / "vectors.npy", np.zeros((len(chunks), 4), "float32"))
+
+        write_build(newer, "build-new")
+        vr.write_mirror_stamp(sub5, "fake", "build-new", 2, "build-new")
+        stale = load(d5, [{"path": "a/one.md", "text": "one"}], "build-old", build_id="build-old")
+        stale_engine = FakeEngine()
+        published = stale._ensure_mirror_fresh(stale_engine)
+        chk("an older reader refuses to publish its mirror", published is False and stale_engine.refills == 0)
+        chk("the newer mirror stamp survives the older reader",
+            json.loads(vr.mirror_stamp_path(sub5, "fake").read_text()).get("build_id") == "build-new")
+
+        # _engine retries on the build that is on disk, instead of trusting the old handle.
+        import vault_recall_backends as vrb
+        write_build([{"path": "a/one.md", "text": "one"}], "build-old")
+        vr.write_mirror_stamp(sub5, "fake", "build-old", 1, "build-old")
+        live5 = vr.Index(d5)
+        live5.backend_name = "fake"
+        live5._maybe_reload()                          # this reader loaded build-old
+        write_build(newer, "build-new")                # another process indexes meanwhile
+        vr.write_mirror_stamp(sub5, "fake", "build-new", 2, "build-new")
+        original_open = vrb.open_backend
+        fresh_engine = FakeEngine()
+        vrb.open_backend = lambda name, dir_, dim: fresh_engine
+        try:
+            got = live5._engine()
+            chk("a reader that fell behind reopens on the disk build",
+                got is fresh_engine and live5.build_id == "build-new" and live5._backend is fresh_engine)
+        finally:
+            vrb.open_backend = original_open
+
+    # A rebuild during embed must not leave the ids of one build mapped into the meta of another.
+    print("rebuild during embed")
+    with tempfile.TemporaryDirectory() as tmp6:
+        import numpy as np
+        import vault_recall_backends as vrb
+        d6 = Path(tmp6)
+        sub6 = d6 / ".vault-recall"
+        sub6.mkdir(parents=True, exist_ok=True)
+        one = [{"path": "a/one.md", "title": "one", "type": "a", "date": "", "hash": "h", "text": "one"}]
+        two = [{"path": "a/aaa.md", "title": "aaa", "type": "a", "date": "", "hash": "h", "text": "aaa"},
+               dict(one[0])]
+
+        def write_build6(chunks, tag):
+            (sub6 / "meta.json").write_text(json.dumps(
+                {"version": vr.__version__, "model": vr.EMBED_MODEL, "indexed_at": tag,
+                 "build_id": tag, "chunks": chunks}), encoding="utf-8")
+            np.save(sub6 / "vectors.npy", np.zeros((len(chunks), 4), "float32"))
+
+        class IdEngine(FakeEngine):
+            def search(self, q, k, scope=None):
+                return [(0, 0.9)]
+
+        write_build6(one, "build-1")
+        vr.write_mirror_stamp(sub6, "fake", "build-1", 1, "build-1")
+        live6 = vr.Index(d6)
+        live6.backend_name = "fake"
+        live6._maybe_reload()
+        engine6 = IdEngine()
+        engine6.held = list(live6.meta)
+        original_open, original_embed = vrb.open_backend, vr.embed
+
+        def open_note(name, dir_, dim):
+            engine6.held = list(live6.meta)
+            return engine6
+
+        def embed_then_rebuild(texts, kind):
+            if kind == "query":
+                write_build6(two, "build-2")             # another request, or `index`, lands
+                vr.write_mirror_stamp(sub6, "fake", "build-2", 2, "build-2")
+                live6._maybe_reload()
+            return np.zeros(4, "float32")
+
+        vrb.open_backend, vr.embed = open_note, embed_then_rebuild
+        try:
+            hits = live6.search("anything", n=1, rerank=False)
+        finally:
+            vrb.open_backend, vr.embed = original_open, original_embed
+        chk("a rebuild during embed answers from the new build",
+            len(hits) == 1 and hits[0]["path"] == "a/aaa.md")
 
     print(f"\nmirror freshness: {len(FAILS)} failed")
     return 1 if FAILS else 0
