@@ -223,12 +223,34 @@ def build_index(vault, index_dir=None, quiet=False, backend=None):
         t0 = time.time()
         be = open_backend(bname, idx, dim)
         be.replace_all(meta, vecs)
+        write_mirror_stamp(idx, bname, stamp, len(meta))
         stats.update({"backend": be.name, "backend_chunks": be.count(),
                       "backend_mirror_s": round(time.time() - t0, 2)})
         be.close()
     if not quiet:
         print(json.dumps(stats), file=sys.stderr)
     return stats
+
+
+def mirror_stamp_path(index_dir, name):
+    """Sidecar recording which index build a backend mirror was filled from."""
+    return Path(index_dir) / f"mirror-{name}.json"
+
+
+def write_mirror_stamp(index_dir, name, indexed_at, chunks):
+    """Remember the `indexed_at` and chunk count the mirror holds."""
+    path = mirror_stamp_path(index_dir, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"indexed_at": indexed_at, "chunks": chunks}), encoding="utf-8")
+
+
+def mirror_is_fresh(index_dir, name, indexed_at):
+    """True when the mirror was filled from the index that `indexed_at` names."""
+    try:
+        stamp = json.loads(mirror_stamp_path(index_dir, name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return stamp.get("indexed_at") == indexed_at
 
 
 class Index:
@@ -278,7 +300,22 @@ class Index:
             from vault_recall_backends import open_backend
             dim = self.vecs.shape[1] if self.vecs is not None and len(self.vecs.shape) == 2 else 768
             self._backend = open_backend(self.backend_name, self.dir, dim)
+            self._ensure_mirror_fresh(self._backend)
         return self._backend
+
+    def _ensure_mirror_fresh(self, engine):
+        """Refill a mirror that another `index` run left behind.
+
+        `index` without `--backend` rewrites the numpy index and no mirror, so
+        the mirror's ids point into a different chunk list: recall returns the
+        wrong notes, or IndexError, or nothing at all. The sidecar written with
+        each mirror names the `indexed_at` it was built from; anything else is
+        refilled from the index just loaded.
+        """
+        if mirror_is_fresh(self.dir, self.backend_name, self.indexed_at):
+            return
+        engine.replace_all(self.meta, self.vecs)
+        write_mirror_stamp(self.dir, self.backend_name, self.indexed_at, len(self.meta))
 
     def stats(self):
         self._maybe_reload()
