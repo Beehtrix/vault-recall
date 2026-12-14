@@ -228,8 +228,13 @@ def build_index(vault, index_dir=None, quiet=False, backend=None):
         from vault_recall_backends import open_backend
         t0 = time.time()
         be = open_backend(bname, idx, dim)
-        be.replace_all(meta, vecs)
-        write_mirror_stamp(idx, bname, stamp, len(meta), build_id)
+        # A serving reader can refill the same mirror from a query at any moment, and a
+        # backend that truncates then copies is not safe against a second filler. Take the
+        # same per-backend lock the query path takes, so a build and a refill cannot
+        # interleave and the stamp always describes what the mirror holds.
+        with mirror_refill_lock(idx, bname):
+            be.replace_all(meta, vecs)
+            write_mirror_stamp(idx, bname, stamp, len(meta), build_id)
         stats.update({"backend": be.name, "backend_chunks": be.count(),
                       "backend_mirror_s": round(time.time() - t0, 2)})
         be.close()

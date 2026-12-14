@@ -358,6 +358,50 @@ def main():
             vrb2.open_backend = original_open8
         chk("a handle that cannot rebind is not cached", got is None and live8._backend is None)
 
+    # `index --backend` fills the mirror too. A serving reader can refill it from a
+    # query at the same moment, so the eager write must take the same lock.
+    print("eager index")
+    with tempfile.TemporaryDirectory() as tmp9:
+        import contextlib
+        import numpy as np
+        import vault_recall_backends as vrb3
+
+        vault9 = Path(tmp9) / "vault"
+        (vault9 / "a").mkdir(parents=True)
+        (vault9 / "a" / "one.md").write_text("one\n", encoding="utf-8")
+        seen = {"depth": 0, "inside": None, "names": []}
+
+        class CountEngine(FakeEngine):
+            def replace_all(self, meta, vecs):
+                seen["inside"] = seen["depth"] > 0
+                super().replace_all(meta, vecs)
+
+            def count(self):
+                return len(self.held or [])
+
+            def close(self):
+                pass
+
+        @contextlib.contextmanager
+        def recording_lock(index_dir, name):
+            seen["depth"] += 1
+            seen["names"].append(name)
+            try:
+                yield
+            finally:
+                seen["depth"] -= 1
+
+        original_open3, original_embed3, original_lock3 = vrb3.open_backend, vr.embed, vr.mirror_refill_lock
+        vrb3.open_backend = lambda name, dir_, dim: CountEngine()
+        vr.embed = lambda texts, kind="passage": [np.zeros(4, "float32") for _ in texts]
+        vr.mirror_refill_lock = recording_lock
+        try:
+            vr.build_index(vault9, quiet=True, backend="fake")
+        finally:
+            vrb3.open_backend, vr.embed, vr.mirror_refill_lock = original_open3, original_embed3, original_lock3
+        chk("a build writes its mirror under the refill lock", seen["inside"] is True)
+        chk("the lock names the backend it guards", seen["names"] == ["fake"])
+
     print(f"\nmirror freshness: {len(FAILS)} failed")
     return 1 if FAILS else 0
 
