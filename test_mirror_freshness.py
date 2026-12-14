@@ -243,6 +243,121 @@ def main():
         chk("a rebuild during embed answers from the new build",
             len(hits) == 1 and hits[0]["path"] == "a/aaa.md")
 
+    # Another process can refill the shared mirror while this one is in a query, so the
+    # ids that come back belong to a chunk list this reader never loaded.
+    print("refill during a query")
+    with tempfile.TemporaryDirectory() as tmp7:
+        import numpy as np
+        import vault_recall_backends as vrb
+        d7 = Path(tmp7)
+        sub7 = d7 / ".vault-recall"
+        sub7.mkdir(parents=True, exist_ok=True)
+        one = [{"path": "a/one.md", "title": "one", "type": "a", "date": "", "hash": "h", "text": "one"}]
+        two = [{"path": "a/aaa.md", "title": "aaa", "type": "a", "date": "", "hash": "h", "text": "aaa"},
+               dict(one[0])]
+
+        def write_build7(chunks, tag):
+            (sub7 / "meta.json").write_text(json.dumps(
+                {"version": vr.__version__, "model": vr.EMBED_MODEL, "indexed_at": tag,
+                 "build_id": tag, "chunks": chunks}), encoding="utf-8")
+            np.save(sub7 / "vectors.npy", np.zeros((len(chunks), 4), "float32"))
+
+        class SilentEngine(FakeEngine):
+            def search(self, q, k, scope=None):
+                return [(0, 0.9)]
+
+        class RefillingEngine(SilentEngine):
+            """Another process publishes a new build and fills the mirror mid-query."""
+
+            def search(self, q, k, scope=None):
+                write_build7(two, "build-2")
+                vr.write_mirror_stamp(sub7, "fake", "build-2", 2, "build-2")
+                return [(0, 0.9)]
+
+        write_build7(one, "build-1")
+        vr.write_mirror_stamp(sub7, "fake", "build-1", 1, "build-1")
+        live7 = vr.Index(d7)
+        live7.backend_name = "fake"
+        live7._maybe_reload()
+        opened = []
+        original_open, original_embed = vrb.open_backend, vr.embed
+
+        def open_engine(name, dir_, dim):
+            engine = RefillingEngine() if not opened else SilentEngine()
+            opened.append(engine)
+            engine.held = list(live7.meta)
+            return engine
+
+        vrb.open_backend = open_engine
+        vr.embed = lambda texts, kind: np.zeros(4, "float32")
+        try:
+            hits = live7.search("anything", n=1, rerank=False)
+        finally:
+            vrb.open_backend, vr.embed = original_open, original_embed
+        chk("a refill during a query does not map its ids into the old meta",
+            len(hits) == 1 and hits[0]["path"] == "a/aaa.md")
+        chk("the reader answered from the build on disk", live7.build_id == "build-2")
+
+    # A handle opened before its table existed must rebind once another process fills it.
+    print("late binding")
+    import vault_recall_backends as vrb2
+
+    class NoRebind:
+        def search(self, q, k, scope=None):
+            return []
+
+    chk("a backend without a rebind is left alone", vrb2.refresh_backend(NoRebind()) is True)
+
+    class LateTable:
+        """Shaped like LanceDBBackend: no table at open, filled by another process later."""
+
+        def __init__(self):
+            self.tbl = None
+            self.filled = False
+
+        def refresh(self):
+            if self.tbl is None and self.filled:
+                self.tbl = "chunks"
+            return self.tbl is not None
+
+        def search(self, q, k, scope=None):
+            return [] if self.tbl is None else [(0, 0.9)]
+
+    late = LateTable()
+    chk("a handle with no table cannot serve yet",
+        late.search(None, 1) == [] and vrb2.refresh_backend(late) is False)
+    late.filled = True
+    chk("the handle rebinds once the table exists",
+        vrb2.refresh_backend(late) is True and late.tbl == "chunks")
+
+    # A handle that cannot rebind must not be cached, or every query answers nothing.
+    import numpy as np
+    with tempfile.TemporaryDirectory() as tmp8:
+        d8 = Path(tmp8)
+        sub8 = d8 / ".vault-recall"
+        sub8.mkdir(parents=True, exist_ok=True)
+        (sub8 / "meta.json").write_text(json.dumps(
+            {"version": vr.__version__, "model": vr.EMBED_MODEL, "indexed_at": "build-1",
+             "build_id": "build-1", "chunks": [{"path": "a/one.md", "text": "one"}]}),
+            encoding="utf-8")
+        np.save(sub8 / "vectors.npy", np.zeros((1, 4), "float32"))
+        vr.write_mirror_stamp(sub8, "fake", "build-1", 1, "build-1")
+
+        class Unbound(LateTable):
+            def refresh(self):
+                return False
+
+        live8 = vr.Index(d8)
+        live8.backend_name = "fake"
+        live8._maybe_reload()
+        original_open8 = vrb2.open_backend
+        vrb2.open_backend = lambda name, dir_, dim: Unbound()
+        try:
+            got = live8._engine()
+        finally:
+            vrb2.open_backend = original_open8
+        chk("a handle that cannot rebind is not cached", got is None and live8._backend is None)
+
     print(f"\nmirror freshness: {len(FAILS)} failed")
     return 1 if FAILS else 0
 

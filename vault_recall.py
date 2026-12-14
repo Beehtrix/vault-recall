@@ -271,6 +271,22 @@ def on_disk_build(index_dir):
     return m.get("build_id"), m.get("indexed_at")
 
 
+def mirror_build(index_dir, name):
+    """The build a mirror's sidecar names, or None when there is no readable sidecar.
+
+    Read before and after a query, it tells whether another process refilled the
+    shared mirror while this one was searching: the ids that came back would then
+    belong to another chunk list.
+    """
+    try:
+        stamp = json.loads(mirror_stamp_path(index_dir, name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(stamp, dict):
+        return None
+    return stamp.get("build_id") or stamp.get("indexed_at")
+
+
 @contextlib.contextmanager
 def mirror_refill_lock(index_dir, name):
     """Exclusive refill lock across processes, so two readers cannot interleave a fill and a stamp.
@@ -364,7 +380,7 @@ class Index:
         for _ in range(2):
             if self._backend is not None:
                 return self._backend
-            from vault_recall_backends import open_backend
+            from vault_recall_backends import open_backend, refresh_backend
             dim = self.vecs.shape[1] if self.vecs is not None and len(self.vecs.shape) == 2 else 768
             engine = open_backend(self.backend_name, self.dir, dim)
             try:
@@ -376,7 +392,7 @@ class Index:
                 except Exception:  # noqa: BLE001 - keep the refill error
                     pass
                 raise
-            if fresh:
+            if fresh and refresh_backend(engine):
                 self._backend = engine
                 return self._backend
             # The index moved on while this reader was on an older build, so the refill was
@@ -432,18 +448,22 @@ class Index:
         # Local stores own file handles/table snapshots. Release each query's reader
         # before a later rebuild, rather than caching a stale table or directory lock.
         with self._lock:
-            # A rebuild can land while this query embeds (another request reloads the index,
-            # or `index` runs). The ids the engine returns belong to the snapshot and to the
-            # mirror opened for it, so take both after that reload, under the lock.
-            self._reload_locked()
-            if not len(self.meta):
-                return []
-            meta, vecs = self.meta, self.vecs
-            eng = self._engine()
-            if eng is not None:                          # best (chunk_index, score) first
+            cands = None
+            for _attempt in (0, 1):
+                # A rebuild can land while this query embeds (another request reloads the index,
+                # or `index` runs). The ids the engine returns belong to the snapshot and to the
+                # mirror opened for it, so take both after that reload, under the lock.
+                self._reload_locked()
+                if not len(self.meta):
+                    return []
+                meta, vecs = self.meta, self.vecs
+                eng = self._engine()
+                if eng is None:
+                    break
+                generation = mirror_build(self.dir, self.backend_name)
                 search_failed = False
                 try:
-                    cands = eng.search(q, DENSE_TOP * 4, scope)
+                    cands = eng.search(q, DENSE_TOP * 4, scope)   # best (chunk_index, score) first
                 except BaseException:
                     search_failed = True
                     raise
@@ -455,6 +475,15 @@ class Index:
                         except Exception:
                             if not search_failed:
                                 raise
+                if mirror_build(self.dir, self.backend_name) == generation:
+                    break
+                # Another process refilled the shared mirror while this query ran, so the ids
+                # that came back belong to its chunk list, not to `meta`. Drop them and query
+                # the build that is on disk now.
+                cands = None
+                self._reload_locked()
+            if cands is None and eng is not None:
+                return []
         if eng is None:
             sims = vecs @ q
             if scope:
