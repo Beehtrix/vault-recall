@@ -39,13 +39,14 @@ class FakeEngine:
         self.refills += 1
 
 
-def load(dir_, meta, indexed_at, backend="fake"):
+def load(dir_, meta, indexed_at, backend="fake", build_id=None):
     """An Index with a hand-built meta, the way _maybe_reload would leave one."""
     idx = vr.Index(dir_)
     idx.backend_name = backend
     idx.meta = meta
     idx.vecs = None
     idx.indexed_at = indexed_at
+    idx.build_id = build_id
     return idx
 
 
@@ -86,6 +87,68 @@ def main():
         engine3 = FakeEngine()
         idx2._ensure_mirror_fresh(engine3)
         chk("each backend has its own stamp", engine3.refills == 1 and other == "fake")
+
+    # A rebuild inside the same second is still a different build: the display timestamp
+    # cannot tell the two apart, so the sidecar records the build id as well.
+    print("same-second rebuild")
+    with tempfile.TemporaryDirectory() as tmp2:
+        same = "2026-12-14T02:00:00"
+        first = load(tmp2, [{"path": "a/one.md", "text": "one"}], same, build_id="build-a")
+        first._ensure_mirror_fresh(FakeEngine())
+        second = load(tmp2, [{"path": "a/aaa.md", "text": "aaa"}, {"path": "a/one.md", "text": "one"}],
+                      same, build_id="build-b")
+        engine = FakeEngine()
+        second._ensure_mirror_fresh(engine)
+        chk("a rebuild in the same second refills the mirror",
+            engine.refills == 1 and engine.held == second.meta)
+        chk("the sidecar names the build it holds",
+            json.loads(vr.mirror_stamp_path(second.dir, "fake").read_text()).get("build_id") == "build-b")
+
+    # A cached handle holds the previous build's ids, so a reload must drop it.
+    print("cached handle")
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as tmp3:
+        import numpy as np
+        d = Path(tmp3)
+
+        def write_index(chunks, tag):
+            sub = d / ".vault-recall"          # Index(vault) keeps the index beside the vault
+            sub.mkdir(parents=True, exist_ok=True)
+            (sub / "meta.json").write_text(json.dumps(
+                {"version": vr.__version__, "model": vr.EMBED_MODEL, "indexed_at": tag,
+                 "build_id": tag, "chunks": chunks}), encoding="utf-8")
+            np.save(sub / "vectors.npy", np.zeros((len(chunks), 4), "float32"))
+
+        write_index([{"path": "a/one.md", "text": "one"}], "build-1")
+        live = vr.Index(d)
+        live.backend_name = "fake"
+        live._maybe_reload()
+        live._backend = FakeEngine()
+        write_index([{"path": "a/aaa.md", "text": "aaa"}, {"path": "a/one.md", "text": "one"}], "build-2")
+        live._maybe_reload()
+        chk("a reload drops the cached handle", live._backend is None and live.build_id == "build-2")
+
+    # A refill that fails leaves no handle for the next call to trust.
+    print("failed refill")
+    with tempfile.TemporaryDirectory() as tmp4:
+        import vault_recall_backends as vrb
+
+        class Exploding(FakeEngine):
+            def replace_all(self, meta, vecs):
+                raise RuntimeError("partial refill")
+
+        broken = load(tmp4, [{"path": "a/one.md", "text": "one"}], "build-x", build_id="build-x")
+        original = vrb.open_backend
+        vrb.open_backend = lambda name, dir_, dim: Exploding()
+        try:
+            raised = False
+            try:
+                broken._engine()
+            except RuntimeError:
+                raised = True
+            chk("a failed refill does not cache a handle", raised and broken._backend is None)
+        finally:
+            vrb.open_backend = original
 
     print(f"\nmirror freshness: {len(FAILS)} failed")
     return 1 if FAILS else 0

@@ -38,6 +38,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -210,10 +211,14 @@ def build_index(vault, index_dir=None, quiet=False, backend=None):
 
     # atomic write: tmp then replace, so a serving process never reads a half-written index
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    # A second-resolution timestamp cannot tell two builds in the same second apart, and a
+    # mirror stamped with one of them would look fresh to the other. `build_id` is unique.
+    build_id = uuid.uuid4().hex
     tmp_v, tmp_m = idx / "vectors.tmp.npy", idx / "meta.tmp.json"
     np.save(tmp_v, vecs)
     tmp_m.write_text(json.dumps({"version": __version__, "model": EMBED_MODEL, "indexed_at": stamp,
-                                 "vault": str(vault), "chunks": meta}, ensure_ascii=False), encoding="utf-8")
+                                 "build_id": build_id, "vault": str(vault), "chunks": meta},
+                                ensure_ascii=False), encoding="utf-8")
     os.replace(tmp_v, idx / "vectors.npy")
     os.replace(tmp_m, idx / "meta.json")
     stats = {"notes_reused": reused, "notes_embedded": changed, "chunks": len(meta), "index": str(idx)}
@@ -223,7 +228,7 @@ def build_index(vault, index_dir=None, quiet=False, backend=None):
         t0 = time.time()
         be = open_backend(bname, idx, dim)
         be.replace_all(meta, vecs)
-        write_mirror_stamp(idx, bname, stamp, len(meta))
+        write_mirror_stamp(idx, bname, stamp, len(meta), build_id)
         stats.update({"backend": be.name, "backend_chunks": be.count(),
                       "backend_mirror_s": round(time.time() - t0, 2)})
         be.close()
@@ -237,19 +242,22 @@ def mirror_stamp_path(index_dir, name):
     return Path(index_dir) / f"mirror-{name}.json"
 
 
-def write_mirror_stamp(index_dir, name, indexed_at, chunks):
-    """Remember the `indexed_at` and chunk count the mirror holds."""
+def write_mirror_stamp(index_dir, name, indexed_at, chunks, build_id=None):
+    """Remember the build and chunk count the mirror holds."""
     path = mirror_stamp_path(index_dir, name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"indexed_at": indexed_at, "chunks": chunks}), encoding="utf-8")
+    path.write_text(json.dumps({"indexed_at": indexed_at, "chunks": chunks, "build_id": build_id}),
+                    encoding="utf-8")
 
 
-def mirror_is_fresh(index_dir, name, indexed_at):
-    """True when the mirror was filled from the index that `indexed_at` names."""
+def mirror_is_fresh(index_dir, name, indexed_at, build_id=None):
+    """True when the mirror was filled from the index build that `build_id` (or `indexed_at`) names."""
     try:
         stamp = json.loads(mirror_stamp_path(index_dir, name).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
+    if build_id:
+        return stamp.get("build_id") == build_id
     return stamp.get("indexed_at") == indexed_at
 
 
@@ -263,7 +271,7 @@ class Index:
         self._backend = None
         self._sig = None
         self._lock = threading.Lock()
-        self.meta, self.vecs, self.indexed_at = [], None, None
+        self.meta, self.vecs, self.indexed_at, self.build_id = [], None, None, None
 
     def _maybe_reload(self):
         import numpy as np
@@ -289,8 +297,17 @@ class Index:
                         f"but VAULT_RECALL_EMBED is {EMBED_MODEL!r}; a model change needs a "
                         f"full re-index, run: python vault_recall.py index {self.vault}")
                 self.meta, self.indexed_at = m["chunks"], m.get("indexed_at")
+                self.build_id = m.get("build_id")
                 self.vecs = np.load(self.dir / "vectors.npy")
                 self._sig = sig
+                # A cached handle holds the previous build's ids, so it cannot outlive the
+                # reload; the next search reopens it and rechecks the mirror.
+                if self._backend is not None:
+                    stale, self._backend = self._backend, None
+                    try:
+                        stale.close()
+                    except Exception:  # noqa: BLE001 - a stale handle must not block the reload
+                        pass
 
     def _engine(self):
         """Backend mirror, opened lazily; numpy means the in-process matrix and needs nothing."""
@@ -299,8 +316,17 @@ class Index:
         if self._backend is None:
             from vault_recall_backends import open_backend
             dim = self.vecs.shape[1] if self.vecs is not None and len(self.vecs.shape) == 2 else 768
-            self._backend = open_backend(self.backend_name, self.dir, dim)
-            self._ensure_mirror_fresh(self._backend)
+            engine = open_backend(self.backend_name, self.dir, dim)
+            try:
+                self._ensure_mirror_fresh(engine)
+            except BaseException:
+                # A failed or partial refill must not leave a handle that later calls trust.
+                try:
+                    engine.close()
+                except Exception:  # noqa: BLE001 - keep the refill error
+                    pass
+                raise
+            self._backend = engine
         return self._backend
 
     def _ensure_mirror_fresh(self, engine):
@@ -312,10 +338,10 @@ class Index:
         each mirror names the `indexed_at` it was built from; anything else is
         refilled from the index just loaded.
         """
-        if mirror_is_fresh(self.dir, self.backend_name, self.indexed_at):
+        if mirror_is_fresh(self.dir, self.backend_name, self.indexed_at, self.build_id):
             return
         engine.replace_all(self.meta, self.vecs)
-        write_mirror_stamp(self.dir, self.backend_name, self.indexed_at, len(self.meta))
+        write_mirror_stamp(self.dir, self.backend_name, self.indexed_at, len(self.meta), self.build_id)
 
     def stats(self):
         self._maybe_reload()
