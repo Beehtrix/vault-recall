@@ -231,10 +231,12 @@ def build_index(vault, index_dir=None, quiet=False, backend=None):
         # A serving reader can refill the same mirror from a query at any moment, and a
         # backend that truncates then copies is not safe against a second filler. Take the
         # same per-backend lock the query path takes, so a build and a refill cannot
-        # interleave and the stamp always describes what the mirror holds.
-        with mirror_refill_lock(idx, bname):
+        # interleave and the stamp always describes what the mirror holds. The engine's
+        # own name is used, not the raw setting: `open_backend` lower-cases it, so an
+        # upper-case setting would take a different lock and stamp from the query path.
+        with mirror_refill_lock(idx, be.name):
             be.replace_all(meta, vecs)
-            write_mirror_stamp(idx, bname, stamp, len(meta), build_id)
+            write_mirror_stamp(idx, be.name, stamp, len(meta), build_id)
         stats.update({"backend": be.name, "backend_chunks": be.count(),
                       "backend_mirror_s": round(time.time() - t0, 2)})
         be.close()
@@ -461,8 +463,13 @@ class Index:
                 self._reload_locked()
                 if not len(self.meta):
                     return []
-                meta, vecs = self.meta, self.vecs
                 eng = self._engine()
+                # _engine reloads again when it refuses a refill, so the snapshot and the
+                # empty check come after it: an id from the newer mirror must not be
+                # dereferenced through the older chunk list.
+                if not len(self.meta):
+                    return []
+                meta, vecs = self.meta, self.vecs
                 if eng is None:
                     break
                 generation = mirror_build(self.dir, self.backend_name)
