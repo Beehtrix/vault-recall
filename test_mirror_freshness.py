@@ -330,6 +330,35 @@ def main():
     chk("the handle rebinds once the table exists",
         vrb2.refresh_backend(late) is True and late.tbl == "chunks")
 
+    # An existing LanceDB handle must rebind after a peer refill drops and recreates
+    # the chunks table; keeping the old table serves ids from the previous build.
+    print("lancedb rebind")
+
+    class FakeLanceDB:
+        def __init__(self):
+            self.tables = {"chunks": object()}
+            self.opened = []
+
+        def table_names(self):
+            return list(self.tables)
+
+        def open_table(self, name):
+            self.opened.append(name)
+            return self.tables[name]
+
+    existing = object.__new__(vrb2.LanceDBBackend)
+    existing.db = FakeLanceDB()
+    existing.tbl = existing.db.tables["chunks"]       # table A, opened before the refill
+    old_table = existing.tbl
+    existing.db.tables["chunks"] = object()           # peer replace_all recreates chunks
+    chk("an existing LanceDB table is rebound after a peer refill",
+        vrb2.refresh_backend(existing) is True
+        and existing.tbl is existing.db.tables["chunks"]
+        and existing.tbl is not old_table)
+    existing.db.tables.clear()                        # peer dropped chunks; nothing to bind
+    chk("a LanceDB handle loses a table that is gone",
+        vrb2.refresh_backend(existing) is False and existing.tbl is None)
+
     # A handle that cannot rebind must not be cached, or every query answers nothing.
     import numpy as np
     with tempfile.TemporaryDirectory() as tmp8:

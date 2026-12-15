@@ -155,9 +155,8 @@ class LanceDBBackend:
         return [(int(r["id"]), 1.0 - float(r["_distance"])) for r in rows]
 
     def refresh(self):
-        """Bind the table if another process created it after this handle opened."""
-        if self.tbl is None and "chunks" in self.db.table_names():
-            self.tbl = self.db.open_table("chunks")
+        """Bind the current table: another process may have created, dropped or replaced it."""
+        self.tbl = self.db.open_table("chunks") if "chunks" in self.db.table_names() else None
         return self.tbl is not None
 
     def count(self):
